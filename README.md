@@ -1105,6 +1105,23 @@ Enable Banking sessions expire after roughly 180 days. bankingsync warns you by 
 
 Accounts connected through one authorisation share one session, so renewing any of them renews all those you share again at the bank. An account connected before bankingsync recorded IBANs and identification hashes cannot be recognised that way and is renewed on its own.
 
+### When a bank fails the authorisation
+
+By default the authorisation lets the bank ask for an additional confirmation
+before it releases transactions older than 90 days (Enable Banking's
+`transactions_extended_history`). Some banks fail the whole authorisation at that
+step. The bank reports `server_error`, Enable Banking's own Tilisy app shows
+"Authentication failure", and a second confirmation request often arrives on the
+phone after the flow has already failed. Raiffeisenkasse Prad-Taufers in South
+Tyrol is a confirmed case.
+
+Untick **Request extended transaction history** on the Connect page, or next to
+**Renew** on the Status page, and authorise again. Without it the bank is not asked
+for that confirmation. Banks that release older history without it still do; the
+rest may return only the last 90 days, so set the start date accordingly. The
+choice is stored with the connection, reused on every later renewal and applies
+to all accounts connected through that authorisation.
+
 ## Updating
 
 ```bash
