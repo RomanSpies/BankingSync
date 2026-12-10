@@ -66,6 +66,7 @@ type BankAccount struct {
 	DriftCents              int64
 	DriftState              string
 	DriftCheckedAt          string
+	SkipExtendedHistory     bool
 }
 
 // NewBankAccount carries the fields needed to create a bank account row.
@@ -86,6 +87,8 @@ type NewBankAccount struct {
 	// latter may be written unattended; an existing budget must never gain a
 	// transaction the user did not ask for.
 	OpeningBalanceState string
+
+	SkipExtendedHistory bool
 }
 
 // Open opens (or creates) the SQLite database at path and runs schema migrations.
@@ -284,6 +287,7 @@ func (s *Store) migrate() error {
 		`ALTER TABLE bank_accounts ADD COLUMN drift_cents INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE bank_accounts ADD COLUMN drift_state TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE bank_accounts ADD COLUMN drift_checked_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE bank_accounts ADD COLUMN skip_extended_history INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE match_decisions ADD COLUMN shadow_version TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE match_decisions ADD COLUMN shadow_outcome TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE match_reviews ADD COLUMN identity TEXT NOT NULL DEFAULT ''`,
@@ -550,7 +554,8 @@ func (s *Store) GetAllBankAccounts() ([]BankAccount, error) {
 		        COALESCE(opening_balance_state, ''), COALESCE(opening_balance_cents, 0),
 		        COALESCE(opening_balance_date, ''), COALESCE(opening_balance_ref, ''),
 		        COALESCE(opening_balance_written_at, ''), COALESCE(balances_access, ''),
-		        COALESCE(drift_cents, 0), COALESCE(drift_state, ''), COALESCE(drift_checked_at, '')
+		        COALESCE(drift_cents, 0), COALESCE(drift_state, ''), COALESCE(drift_checked_at, ''),
+		        COALESCE(skip_extended_history, 0)
 		 FROM bank_accounts ORDER BY created_at ASC`,
 	)
 	if err != nil {
@@ -569,6 +574,7 @@ func (s *Store) GetAllBankAccounts() ([]BankAccount, error) {
 			&a.OpeningBalanceDate, &a.OpeningBalanceRef,
 			&a.OpeningBalanceWrittenAt, &a.BalancesAccess,
 			&a.DriftCents, &a.DriftState, &a.DriftCheckedAt,
+			&a.SkipExtendedHistory,
 		)
 		if err != nil {
 			return nil, err
@@ -587,11 +593,11 @@ func (s *Store) AddBankAccount(a NewBankAccount) (int64, error) {
 	res, err := s.db.Exec(
 		`INSERT INTO bank_accounts
 		   (session_id, account_uid, bank_name, bank_country, actual_account, start_sync_date, session_expiry,
-		    iban, currency, identification_hash, opening_balance_state)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		    iban, currency, identification_hash, opening_balance_state, skip_extended_history)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.SessionID, a.AccountUID, a.BankName, a.BankCountry, a.ActualAccount, a.StartSyncDate, a.SessionExpiry,
 		normaliseIBAN(a.IBAN), strings.ToUpper(strings.TrimSpace(a.Currency)),
-		strings.TrimSpace(a.IdentificationHash), a.OpeningBalanceState,
+		strings.TrimSpace(a.IdentificationHash), a.OpeningBalanceState, a.SkipExtendedHistory,
 	)
 	if err != nil {
 		return 0, err
@@ -601,12 +607,13 @@ func (s *Store) AddBankAccount(a NewBankAccount) (int64, error) {
 
 // Renewal is what a newly authorised session says about an existing account.
 type Renewal struct {
-	SessionID          string
-	AccountUID         string
-	SessionExpiry      string
-	IBAN               string
-	Currency           string
-	IdentificationHash string
+	SessionID           string
+	AccountUID          string
+	SessionExpiry       string
+	IBAN                string
+	Currency            string
+	IdentificationHash  string
+	SkipExtendedHistory bool
 }
 
 // RenewBankAccountSession points an existing account at a newly authorised
@@ -642,12 +649,13 @@ func (s *Store) RenewBankAccountSession(id int64, r Renewal) error {
 		    identification_hash = COALESCE(NULLIF(?, ''), identification_hash),
 		    session_ended_at = '', session_ended_reason = '',
 		    balances_access = '',
+		    skip_extended_history = ?,
 		    opening_balance_state = CASE WHEN opening_balance_state = 'denied'
 		                                 THEN '' ELSE opening_balance_state END
 		WHERE id = ?`,
 		r.SessionID, r.AccountUID, r.SessionExpiry,
 		normaliseIBAN(r.IBAN), strings.ToUpper(strings.TrimSpace(r.Currency)),
-		strings.TrimSpace(r.IdentificationHash), id,
+		strings.TrimSpace(r.IdentificationHash), r.SkipExtendedHistory, id,
 	)
 	if err != nil {
 		return err
