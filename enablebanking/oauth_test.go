@@ -167,7 +167,7 @@ func TestStartAuth_success(t *testing.T) {
 		})
 	})
 	c := newTestClientWith(t, mux)
-	url, _, err := c.StartAuth(context.Background(), "TestBank", "DE", "personal", "state-uuid", "http://localhost:8080")
+	url, _, err := c.StartAuth(context.Background(), AuthRequest{BankName: "TestBank", BankCountry: "DE", PSUType: "personal", State: "state-uuid", RedirectBase: "http://localhost:8080"})
 	if err != nil {
 		t.Fatalf("StartAuth: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestStartAuth_setsRedirectURLAndState(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"url": "https://bank.example.com"})
 	})
 	c := newTestClientWith(t, mux)
-	_, _, _ = c.StartAuth(context.Background(), "TestBank", "DE", "personal", "uuid-123", "http://myapp:8080")
+	_, _, _ = c.StartAuth(context.Background(), AuthRequest{BankName: "TestBank", BankCountry: "DE", PSUType: "personal", State: "uuid-123", RedirectBase: "http://myapp:8080"})
 
 	if capturedBody["redirect_url"] != "http://myapp:8080/callback" {
 		t.Errorf("redirect_url: got %q, want http://myapp:8080/callback", capturedBody["redirect_url"])
@@ -203,7 +203,7 @@ func TestStartAuth_httpError(t *testing.T) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 	})
 	c := newTestClientWith(t, mux)
-	_, _, err := c.StartAuth(context.Background(), "Bank", "DE", "personal", "uuid", "http://localhost:8080")
+	_, _, err := c.StartAuth(context.Background(), AuthRequest{BankName: "Bank", BankCountry: "DE", PSUType: "personal", State: "uuid", RedirectBase: "http://localhost:8080"})
 	if err == nil {
 		t.Error("expected error on HTTP 400")
 	}
@@ -335,8 +335,10 @@ func TestStartAuth_requestsClampedValidityAndReturnsIt(t *testing.T) {
 	c := newTestClientWith(t, mux)
 
 	before := time.Now().UTC()
-	_, expiresAt, err := c.StartAuth(context.Background(), "ShortBank", "DE", "personal", "s", "http://localhost:8443",
-		90*24*time.Hour)
+	_, expiresAt, err := c.StartAuth(context.Background(), AuthRequest{
+		BankName: "ShortBank", BankCountry: "DE", PSUType: "personal", State: "s",
+		RedirectBase: "http://localhost:8443", Validity: 90 * 24 * time.Hour,
+	})
 	if err != nil {
 		t.Fatalf("StartAuth: %v", err)
 	}
@@ -366,7 +368,7 @@ func TestStartAuth_defaultValidityWhenUnspecified(t *testing.T) {
 	c := newTestClientWith(t, mux)
 
 	before := time.Now().UTC()
-	_, expiresAt, err := c.StartAuth(context.Background(), "Bank", "DE", "personal", "s", "http://localhost:8443")
+	_, expiresAt, err := c.StartAuth(context.Background(), AuthRequest{BankName: "Bank", BankCountry: "DE", PSUType: "personal", State: "s", RedirectBase: "http://localhost:8443"})
 	if err != nil {
 		t.Fatalf("StartAuth: %v", err)
 	}
@@ -385,7 +387,7 @@ func TestStartAuth_requestsBalanceAndTransactionAccess(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"url": "https://bank.example.com/auth"})
 	})
 	c := newTestClientWith(t, mux)
-	if _, _, err := c.StartAuth(context.Background(), "TestBank", "DE", "personal", "s", "http://localhost:8080"); err != nil {
+	if _, _, err := c.StartAuth(context.Background(), AuthRequest{BankName: "TestBank", BankCountry: "DE", PSUType: "personal", State: "s", RedirectBase: "http://localhost:8080"}); err != nil {
 		t.Fatalf("StartAuth: %v", err)
 	}
 
@@ -413,7 +415,7 @@ func TestStartAuth_balanceAccessCanBeOptedOut(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"url": "https://bank.example.com/auth"})
 	})
 	c := newTestClientWith(t, mux)
-	if _, _, err := c.StartAuth(context.Background(), "TestBank", "DE", "personal", "s", "http://localhost:8080"); err != nil {
+	if _, _, err := c.StartAuth(context.Background(), AuthRequest{BankName: "TestBank", BankCountry: "DE", PSUType: "personal", State: "s", RedirectBase: "http://localhost:8080"}); err != nil {
 		t.Fatalf("StartAuth: %v", err)
 	}
 
@@ -423,6 +425,45 @@ func TestStartAuth_balanceAccessCanBeOptedOut(t *testing.T) {
 	}
 	if v, _ := access["transactions"].(bool); !v {
 		t.Error("opting out of balances must not disable transactions")
+	}
+}
+
+func TestStartAuth_extendedHistoryIsLeftToTheDefaultUnlessSkipped(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		skip    bool
+		present bool
+	}{
+		{name: "requested", skip: false, present: false},
+		{name: "skipped", skip: true, present: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured map[string]any
+			mux := http.NewServeMux()
+			mux.HandleFunc("/auth", func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&captured)
+				_ = json.NewEncoder(w).Encode(map[string]string{"url": "https://bank.example.com/auth"})
+			})
+			c := newTestClientWith(t, mux)
+			if _, _, err := c.StartAuth(context.Background(), AuthRequest{
+				BankName: "Raiffeisenkasse", BankCountry: "IT", PSUType: "personal", State: "s",
+				RedirectBase: "http://localhost:8080", SkipExtendedHistory: tc.skip,
+			}); err != nil {
+				t.Fatalf("StartAuth: %v", err)
+			}
+
+			access, _ := captured["access"].(map[string]any)
+			v, present := access["transactions_extended_history"]
+			if present != tc.present {
+				t.Fatalf("transactions_extended_history present = %v, want %v (access %#v)", present, tc.present, access)
+			}
+			if present && v != false {
+				t.Errorf("transactions_extended_history = %#v, want false", v)
+			}
+			if got, _ := access["transactions"].(bool); !got {
+				t.Error("skipping extended history must still request transactions")
+			}
+		})
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -517,6 +518,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if psuType == "" {
 		psuType = "personal"
 	}
+	skipHistory := skipsExtendedHistory(r, false)
 
 	stateUUID := uuid.New().String()
 	_ = s.st.SetSetting("pending_session_state", stateUUID)
@@ -524,10 +526,17 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	_ = s.st.SetSetting("pending_bank_country", bankCountry)
 	_ = s.st.SetSetting("pending_renew_account_id", "")
 	_ = s.st.SetSetting("pending_auth_url", "")
+	_ = s.st.SetSetting(pendingSkipHistoryKey, strconv.FormatBool(skipHistory))
 
-	appBaseURL := detectBaseURL(r, s.st)
-	authURL, expiresAt, err := s.eb.StartAuth(r.Context(), bankName, bankCountry, psuType, stateUUID, appBaseURL,
-		s.consentValidity(bankName, bankCountry))
+	authURL, expiresAt, err := s.eb.StartAuth(r.Context(), enablebanking.AuthRequest{
+		BankName:            bankName,
+		BankCountry:         bankCountry,
+		PSUType:             psuType,
+		State:               stateUUID,
+		RedirectBase:        detectBaseURL(r, s.st),
+		Validity:            s.consentValidity(bankName, bankCountry),
+		SkipExtendedHistory: skipHistory,
+	})
 	if err != nil {
 		errMsg := "Failed to start authorisation: " + err.Error()
 		if isWrongASPSPError(err) {
@@ -565,6 +574,10 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	code := r.URL.Query().Get("code")
 	rawState := r.URL.Query().Get("state")
 
+	if bankErr := r.URL.Query().Get("error"); bankErr != "" {
+		http.Redirect(w, r, "/connect?error="+urlEncode(s.bankRefusal(bankErr, r.URL.Query().Get("error_description"))), http.StatusFound)
+		return
+	}
 	if code == "" || rawState == "" {
 		http.Redirect(w, r, "/connect?error=Missing+callback+parameters", http.StatusFound)
 		return
@@ -605,12 +618,14 @@ func (s *Server) finishAuth(w http.ResponseWriter, r *http.Request, sr *enableba
 		expiry = time.Now().UTC().Add(enablebanking.DefaultConsentValidity).Format(time.RFC3339)
 	}
 	renewAccountID, _ := s.st.GetSetting("pending_renew_account_id")
+	c := consent{sessionID: sr.SessionID, expiry: expiry, skipExtendedHistory: s.settingBool(pendingSkipHistoryKey)}
 
 	_ = s.st.SetSetting("pending_session_state", "")
 	_ = s.st.SetSetting("pending_bank_name", "")
 	_ = s.st.SetSetting("pending_bank_country", "")
 	_ = s.st.SetSetting("pending_renew_account_id", "")
 	_ = s.st.SetSetting("pending_auth_url", "")
+	_ = s.st.SetSetting(pendingSkipHistoryKey, "")
 
 	var renewing store.BankAccount
 	if renewAccountID != "" {
@@ -623,7 +638,7 @@ func (s *Server) finishAuth(w http.ResponseWriter, r *http.Request, sr *enableba
 		renewing = existing
 	}
 
-	taken, err := s.carrySiblings(r.Context(), bankName, bankCountry, sr, expiry)
+	taken, err := s.carrySiblings(r.Context(), bankName, bankCountry, sr.Accounts, c)
 	if err != nil {
 		http.Redirect(w, r, "/connect?error="+urlEncode("Moving the connected accounts failed: "+err.Error()), http.StatusFound)
 		return
@@ -636,7 +651,7 @@ func (s *Server) finishAuth(w http.ResponseWriter, r *http.Request, sr *enableba
 			a, ok = remaining[0], true
 		}
 		if ok {
-			if err := s.st.RenewBankAccountSession(renewing.ID, renewalFrom(a, sr.SessionID, expiry)); err != nil {
+			if err := s.st.RenewBankAccountSession(renewing.ID, renewalFrom(a, c)); err != nil {
 				http.Redirect(w, r, "/connect?error="+urlEncode("Renewal failed: "+err.Error()), http.StatusFound)
 				return
 			}
@@ -655,6 +670,7 @@ func (s *Server) finishAuth(w http.ResponseWriter, r *http.Request, sr *enableba
 	_ = s.st.SetSetting("pending_auth_expiry", expiry)
 	_ = s.st.SetSetting("pending_auth_bank_name", bankName)
 	_ = s.st.SetSetting("pending_auth_bank_country", bankCountry)
+	_ = s.st.SetSetting(pendingAuthSkipHistoryKey, strconv.FormatBool(c.skipExtendedHistory))
 
 	http.Redirect(w, r, "/pick-account", http.StatusFound)
 }
@@ -754,7 +770,7 @@ func sameBank(a store.BankAccount, bankName, bankCountry string) bool {
 		strings.EqualFold(strings.TrimSpace(a.BankCountry), strings.TrimSpace(bankCountry))
 }
 
-func (s *Server) carrySiblings(ctx context.Context, bankName, bankCountry string, sr *enablebanking.SessionResponse, expiry string) (map[string]bool, error) {
+func (s *Server) carrySiblings(ctx context.Context, bankName, bankCountry string, offered []enablebanking.SessionAccount, c consent) (map[string]bool, error) {
 	accounts, err := s.st.GetAllBankAccounts()
 	if err != nil {
 		return nil, err
@@ -765,11 +781,11 @@ func (s *Server) carrySiblings(ctx context.Context, bankName, bankCountry string
 		if !sameBank(a, bankName, bankCountry) {
 			continue
 		}
-		match, ok, decided := strongMatch(a, sr.Accounts)
+		match, ok, decided := strongMatch(a, offered)
 		if !decided || !ok {
 			continue
 		}
-		if err := s.st.RenewBankAccountSession(a.ID, renewalFrom(match, sr.SessionID, expiry)); err != nil {
+		if err := s.st.RenewBankAccountSession(a.ID, renewalFrom(match, c)); err != nil {
 			return taken, err
 		}
 		taken[match.EffectiveUID()] = true
@@ -814,16 +830,23 @@ func only(offered []enablebanking.SessionAccount, match func(enablebanking.Sessi
 	return found, n == 1
 }
 
+type consent struct {
+	sessionID           string
+	expiry              string
+	skipExtendedHistory bool
+}
+
 // renewalFrom is what the chosen account of a new session writes onto the
 // account it renews.
-func renewalFrom(a enablebanking.SessionAccount, sessionID, expiry string) store.Renewal {
+func renewalFrom(a enablebanking.SessionAccount, c consent) store.Renewal {
 	return store.Renewal{
-		SessionID:          sessionID,
-		AccountUID:         a.EffectiveUID(),
-		SessionExpiry:      expiry,
-		IBAN:               a.IBAN,
-		Currency:           a.Currency,
-		IdentificationHash: a.IdentificationHash,
+		SessionID:           c.sessionID,
+		AccountUID:          a.EffectiveUID(),
+		SessionExpiry:       c.expiry,
+		IBAN:                a.IBAN,
+		Currency:            a.Currency,
+		IdentificationHash:  a.IdentificationHash,
+		SkipExtendedHistory: c.skipExtendedHistory,
 	}
 }
 
@@ -877,6 +900,7 @@ func (s *Server) handlePickAccount(w http.ResponseWriter, r *http.Request) {
 	expiry, _ := s.st.GetSetting("pending_auth_expiry")
 	bankName, _ := s.st.GetSetting("pending_auth_bank_name")
 	bankCountry, _ := s.st.GetSetting("pending_auth_bank_country")
+	c := consent{sessionID: sessionID, expiry: expiry, skipExtendedHistory: s.settingBool(pendingAuthSkipHistoryKey)}
 	defaultAccount := s.defaultBudgetAccount()
 	defaultStart := time.Now().UTC().AddDate(0, 0, -30).Format("2006-01-02")
 
@@ -946,7 +970,7 @@ func (s *Server) handlePickAccount(w http.ResponseWriter, r *http.Request) {
 
 	if isRenewal {
 		a, _ := findAccount(accounts, r.FormValue("account_uid"))
-		if err := s.st.RenewBankAccountSession(renewing.ID, renewalFrom(a, sessionID, expiry)); err != nil {
+		if err := s.st.RenewBankAccountSession(renewing.ID, renewalFrom(a, c)); err != nil {
 			http.Error(w, "Failed to renew: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -982,16 +1006,17 @@ func (s *Server) handlePickAccount(w http.ResponseWriter, r *http.Request) {
 			name = bankName
 		}
 		if _, err := s.st.AddBankAccount(store.NewBankAccount{
-			SessionID:          sessionID,
-			AccountUID:         p.EffectiveUID(),
-			BankName:           bankName,
-			BankCountry:        bankCountry,
-			ActualAccount:      name,
-			StartSyncDate:      p.StartDate,
-			SessionExpiry:      expiry,
-			IBAN:               p.IBAN,
-			Currency:           p.Currency,
-			IdentificationHash: p.IdentificationHash,
+			SessionID:           sessionID,
+			AccountUID:          p.EffectiveUID(),
+			BankName:            bankName,
+			BankCountry:         bankCountry,
+			ActualAccount:       name,
+			StartSyncDate:       p.StartDate,
+			SessionExpiry:       expiry,
+			IBAN:                p.IBAN,
+			Currency:            p.Currency,
+			IdentificationHash:  p.IdentificationHash,
+			SkipExtendedHistory: c.skipExtendedHistory,
 		}); err != nil {
 			http.Error(w, "Failed to save: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -1008,6 +1033,7 @@ func (s *Server) clearPendingAuth() {
 	for _, key := range []string{
 		"pending_auth_session_id", "pending_auth_accounts", "pending_auth_expiry",
 		"pending_auth_bank_name", "pending_auth_bank_country", "pending_auth_renew_account_id",
+		pendingAuthSkipHistoryKey,
 	} {
 		_ = s.st.SetSetting(key, "")
 	}
@@ -1072,21 +1098,12 @@ func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
 	idStr := r.FormValue("account_id")
 	id, _ := strconv.ParseInt(idStr, 10, 64)
 
-	accounts, _ := s.st.GetAllBankAccounts()
-	var bankName, bankCountry string
-	var found bool
-	for _, a := range accounts {
-		if a.ID == id {
-			bankName = a.BankName
-			bankCountry = a.BankCountry
-			found = true
-			break
-		}
-	}
+	account, found := s.bankAccount(id)
 	if !found {
 		http.Redirect(w, r, "/status", http.StatusFound)
 		return
 	}
+	bankName, bankCountry := account.BankName, account.BankCountry
 	if bankName == "" {
 		// Migrated account has no bank name stored — user must re-select their bank.
 		http.Redirect(w, r, "/connect?error="+urlEncode("Your account was migrated without bank details. Please re-connect your bank to renew access."), http.StatusFound)
@@ -1098,10 +1115,18 @@ func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {
 	_ = s.st.SetSetting("pending_bank_name", bankName)
 	_ = s.st.SetSetting("pending_bank_country", bankCountry)
 	_ = s.st.SetSetting("pending_renew_account_id", idStr)
+	skipHistory := skipsExtendedHistory(r, account.SkipExtendedHistory)
+	_ = s.st.SetSetting(pendingSkipHistoryKey, strconv.FormatBool(skipHistory))
 
-	appBaseURL := detectBaseURL(r, s.st)
-	authURL, expiresAt, err := s.eb.StartAuth(r.Context(), bankName, bankCountry, "personal", stateUUID, appBaseURL,
-		s.consentValidity(bankName, bankCountry))
+	authURL, expiresAt, err := s.eb.StartAuth(r.Context(), enablebanking.AuthRequest{
+		BankName:            bankName,
+		BankCountry:         bankCountry,
+		PSUType:             "personal",
+		State:               stateUUID,
+		RedirectBase:        detectBaseURL(r, s.st),
+		Validity:            s.consentValidity(bankName, bankCountry),
+		SkipExtendedHistory: skipHistory,
+	})
 	if err != nil {
 		http.Redirect(w, r, "/connect?error="+urlEncode("Failed to start renewal: "+err.Error()), http.StatusFound)
 		return
@@ -1553,6 +1578,39 @@ func (s *Server) consentValidity(bankName, bankCountry string) time.Duration {
 		}
 	}
 	return enablebanking.DefaultConsentValidity
+}
+
+const (
+	extendedHistoryField      = "extended_history"
+	pendingSkipHistoryKey     = "pending_skip_extended_history"
+	pendingAuthSkipHistoryKey = "pending_auth_skip_extended_history"
+)
+
+func skipsExtendedHistory(r *http.Request, fallback bool) bool {
+	_ = r.ParseForm()
+	values, sent := r.PostForm[extendedHistoryField]
+	if !sent {
+		return fallback
+	}
+	return !slices.Contains(values, "on")
+}
+
+func (s *Server) settingBool(key string) bool {
+	v, _ := s.st.GetSetting(key)
+	b, _ := strconv.ParseBool(v)
+	return b
+}
+
+func (s *Server) bankRefusal(code, description string) string {
+	msg := "The bank did not complete the authorisation (" + code + ")"
+	if description != "" {
+		msg += ": " + description
+	}
+	if s.settingBool(pendingSkipHistoryKey) {
+		return msg + "."
+	}
+	return msg + ". Some banks fail when extended transaction history is requested; " +
+		"if this keeps happening, try again with \"Request extended transaction history\" unchecked."
 }
 
 func isRequestTooLarge(err error) bool {

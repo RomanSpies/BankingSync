@@ -100,6 +100,15 @@ function copyURL() {
     </select>
   </div>
 
+  <div class="field">
+    <label for="extendedHistory">
+      <input type="hidden" name="extended_history" value="off">
+      <input id="extendedHistory" type="checkbox" name="extended_history" value="on" checked>
+      Request extended transaction history
+    </label>
+    <p class="field-hint">Some banks ask for an extra confirmation before releasing transactions older than 90 days, and some fail the whole authorisation over it. Uncheck this if connecting keeps failing: the bank is then not asked for that confirmation, and depending on the bank only the last 90 days may be available. The choice is kept for this connection and reused when you renew it.</p>
+  </div>
+
   <div class="mt">
     <button type="submit" class="btn btn-primary">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
