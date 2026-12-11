@@ -105,6 +105,11 @@
         <div class="actions">
           <form method="POST" action="/renew">
             <input type="hidden" name="account_id" value="{{.ID}}">
+            <input type="hidden" name="extended_history" value="off">
+            <label class="renew-history" title="Ask the bank for transactions older than 90 days. Some banks fail the authorisation over the extra confirmation this needs; uncheck it if renewing keeps failing. Depending on the bank, only the last 90 days may then be available.">
+              <input type="checkbox" name="extended_history" value="on"{{if not .SkipExtendedHistory}} checked{{end}}>
+              extended history
+            </label>
             <button type="submit" class="btn btn-ghost btn-sm">Renew</button>
           </form>
           <form method="POST" action="/reset-sync" onsubmit="return confirmReset(this)">

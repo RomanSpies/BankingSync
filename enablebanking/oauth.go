@@ -266,15 +266,26 @@ func (c *Client) GetASPSPs(ctx context.Context) ([]ASPSP, error) {
 	return data.ASPSPs, nil
 }
 
+type AuthRequest struct {
+	BankName            string
+	BankCountry         string
+	PSUType             string
+	State               string
+	RedirectBase        string
+	Validity            time.Duration
+	SkipExtendedHistory bool
+}
+
 // StartAuth initiates the OAuth authorisation flow and returns the redirect URL
 // that the user must open in their browser. Enable Banking will redirect the user
-// to appBaseURL+"/callback" with code and state query parameters on completion.
-func (c *Client) StartAuth(ctx context.Context, bankName, bankCountry, psuType, stateUUID, appBaseURL string, validity ...time.Duration) (string, time.Time, error) {
+// to RedirectBase+"/callback" with code and state query parameters on completion.
+func (c *Client) StartAuth(ctx context.Context, ar AuthRequest) (string, time.Time, error) {
 	tracer := otel.Tracer("bankingsync/enablebanking")
 	ctx, span := tracer.Start(ctx, "enablebanking.start_auth",
 		trace.WithAttributes(
-			attribute.String("bank", bankName),
-			attribute.String("country", bankCountry),
+			attribute.String("bank", ar.BankName),
+			attribute.String("country", ar.BankCountry),
+			attribute.Bool("extended_history", !ar.SkipExtendedHistory),
 		),
 	)
 	defer span.End()
@@ -285,8 +296,8 @@ func (c *Client) StartAuth(ctx context.Context, bankName, bankCountry, psuType, 
 	}
 
 	window := DefaultConsentValidity
-	if len(validity) > 0 && validity[0] > 0 {
-		window = validity[0]
+	if ar.Validity > 0 {
+		window = ar.Validity
 	}
 	expiresAt := time.Now().UTC().Add(window).Truncate(time.Second)
 	validUntil := expiresAt.Format("2006-01-02T15:04:05Z")
@@ -301,13 +312,16 @@ func (c *Client) StartAuth(ctx context.Context, bankName, bankCountry, psuType, 
 		"transactions": true,
 		"balances":     RequestBalanceAccess(),
 	}
+	if ar.SkipExtendedHistory {
+		access["transactions_extended_history"] = false
+	}
 
 	payload := map[string]any{
 		"access":       access,
-		"aspsp":        map[string]string{"name": bankName, "country": bankCountry},
-		"state":        stateUUID,
-		"redirect_url": appBaseURL + "/callback",
-		"psu_type":     psuType,
+		"aspsp":        map[string]string{"name": ar.BankName, "country": ar.BankCountry},
+		"state":        ar.State,
+		"redirect_url": ar.RedirectBase + "/callback",
+		"psu_type":     ar.PSUType,
 	}
 	body, _ := json.Marshal(payload)
 
@@ -339,9 +353,10 @@ func (c *Client) StartAuth(ctx context.Context, bankName, bankCountry, psuType, 
 		return "", time.Time{}, fmt.Errorf("decode /auth: %w", err)
 	}
 	olog.Info(ctx, "enablebanking.start_auth.completed",
-		logs.String("bank", bankName),
-		logs.String("country", bankCountry),
+		logs.String("bank", ar.BankName),
+		logs.String("country", ar.BankCountry),
 		logs.String("valid_until", validUntil),
+		logs.Bool("extended_history", !ar.SkipExtendedHistory),
 	)
 	return result.URL, expiresAt, nil
 }

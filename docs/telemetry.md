@@ -499,7 +499,7 @@ only span whose name is built at run time.
 | `enablebanking.fetch_page` | `txn_count`, `has_more` |
 | `enablebanking.fetch_balances` | `balance_count` |
 | `enablebanking.get_aspsps` | `bank_count` |
-| `enablebanking.start_auth` | `bank`, `country` |
+| `enablebanking.start_auth` | `bank`, `country`, `extended_history` |
 | `enablebanking.complete_auth` | `account_count` |
 | `firefly <METHOD> <route>` | `http.request.method`, `url.path`, `firefly.idempotent`, `http.response.status_code`, `http.request.resend_count`; events `retry` (`attempt`, `reason` ∈ `transport`, `server_error`) and `rate_limited` (`attempt`, `wait_seconds`) |
 | `firefly.list_transactions` | `firefly.account_id`, `firefly.window_start`, `firefly.window_end`, `firefly.result_count` |

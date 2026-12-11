@@ -254,6 +254,36 @@ func TestRenewBankAccountSession_refusesAnUnknownAccount(t *testing.T) {
 	}
 }
 
+func TestBankAccount_extendedHistoryChoiceFollowsEachConsent(t *testing.T) {
+	st := openTestStore(t)
+	id, _ := st.AddBankAccount(store.NewBankAccount{
+		SessionID: "s1", AccountUID: "u1", BankName: "Raiffeisenkasse", BankCountry: "IT",
+		SessionExpiry: "2027-01-01T00:00:00Z", SkipExtendedHistory: true,
+	})
+	skip := func() bool {
+		t.Helper()
+		accounts, err := st.GetAllBankAccounts()
+		if err != nil || len(accounts) != 1 {
+			t.Fatalf("GetAllBankAccounts: %v (%d rows)", err, len(accounts))
+		}
+		return accounts[0].SkipExtendedHistory
+	}
+	if !skip() {
+		t.Fatal("the choice made when connecting was not stored")
+	}
+
+	for _, want := range []bool{false, true} {
+		if err := st.RenewBankAccountSession(id, store.Renewal{
+			SessionID: "s", AccountUID: "u", SessionExpiry: "2027-06-01T00:00:00Z", SkipExtendedHistory: want,
+		}); err != nil {
+			t.Fatalf("RenewBankAccountSession: %v", err)
+		}
+		if got := skip(); got != want {
+			t.Errorf("after a renewal with SkipExtendedHistory=%v the row says %v", want, got)
+		}
+	}
+}
+
 func TestRemoveBankAccount(t *testing.T) {
 	st := openTestStore(t)
 	id, _ := st.AddBankAccount(store.NewBankAccount{SessionID: "sess", AccountUID: "acct", BankName: "Bank", BankCountry: "DE", SessionExpiry: "2025-01-01T00:00:00Z"})
@@ -1013,6 +1043,9 @@ func TestMigration_addsOpeningBalanceColumnsToALegacyDatabase(t *testing.T) {
 	}
 	if accounts[0].BankName != "OldBank" {
 		t.Errorf("existing data was lost: %#v", accounts[0])
+	}
+	if accounts[0].SkipExtendedHistory {
+		t.Error("a pre-existing connection came out skipping extended history; it was authorised with it")
 	}
 }
 
